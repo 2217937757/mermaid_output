@@ -9,10 +9,15 @@ import re
 from datetime import datetime
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-# 配置日志
+# 配置日志（同时输出到控制台和文件）
+log_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mermaid_converter.log')
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler(log_file, encoding='utf-8'),
+        logging.StreamHandler(sys.stdout)
+    ]
 )
 logger = logging.getLogger(__name__)
 
@@ -115,15 +120,18 @@ def validate_mermaid_code(code: str) -> tuple[bool, str]:
         if re.search(pattern, code, re.IGNORECASE):
             return False, f"检测到不安全的代码模式：{pattern}"
     
-    # 检查是否包含基本的 mermaid 图表类型
+    # 检查是否包含基本的 mermaid 图表类型（去除前导空格和换行后检查）
     valid_types = ['graph', 'flowchart', 'sequenceDiagram', 'classDiagram', 
                    'stateDiagram', 'erDiagram', 'journey', 'gantt', 
                    'pie', 'quadrantChart', 'requirementDiagram', 'gitGraph',
                    'C4Context', 'mindmap']
     
-    has_valid_type = any(code.strip().startswith(t) for t in valid_types)
+    # 使用 strip() 后的代码进行检查
+    stripped_code = code.strip()
+    has_valid_type = any(stripped_code.startswith(t) for t in valid_types)
     if not has_valid_type:
-        logger.warning("未检测到标准的 Mermaid 图表类型")
+        logger.warning(f"未检测到标准的 Mermaid 图表类型。代码开头：{stripped_code[:50]}")
+        # 仅警告，不阻止生成（允许非标准图表类型）
     
     return True, "验证通过"
 
@@ -180,12 +188,16 @@ class MermaidConverter:
         try:
             # 确保浏览器已初始化
             if not self.initialized:
+                logger.info("浏览器未初始化，现在开始初始化...")
                 self.initialize_browser()
+            
+            logger.info(f"开始转换，代码长度：{len(code)} 字符")
             
             # 验证代码
             is_valid, msg = validate_mermaid_code(code)
             if not is_valid:
-                raise ValueError(msg)
+                logger.warning(f"代码验证警告：{msg}")
+                # 继续执行，因为验证函数现在只返回警告
             
             # 构建 HTML
             mermaid_cdn = "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"
@@ -222,20 +234,26 @@ class MermaidConverter:
             </html>
             """
             
+            logger.info("HTML 页面构建完成，开始加载...")
             # 加载页面
             self.page.set_content(html, wait_until="networkidle", timeout=timeout)
+            logger.info("页面加载完成，等待 SVG 渲染...")
             
             # 等待元素渲染
             try:
                 self.page.wait_for_selector(".mermaid > svg", timeout=timeout)
+                logger.info("SVG 元素渲染完成")
             except PlaywrightTimeoutError:
+                logger.error("等待 SVG 渲染超时")
                 raise TimeoutError("Mermaid 图表渲染超时，请检查代码是否正确")
             
             # 截图
             svg_element = self.page.query_selector(".mermaid > svg")
             if not svg_element:
+                logger.error("无法找到 SVG 元素")
                 raise RuntimeError("无法找到生成的 SVG 元素")
             
+            logger.info(f"开始截图，保存到：{save_path}")
             svg_element.screenshot(
                 path=save_path,
                 omit_background=True,
@@ -246,7 +264,7 @@ class MermaidConverter:
             return True
             
         except Exception as e:
-            logger.error(f"转换失败：{e}")
+            logger.error(f"转换失败：{type(e).__name__} - {str(e)}", exc_info=True)
             raise
     
     def close(self):
@@ -292,18 +310,32 @@ def generate():
     is_valid, msg = validate_mermaid_code(code)
     if not is_valid:
         messagebox.showwarning("输入验证失败", msg)
+        logger.warning(f"验证失败：{msg}")
         return
+    
+    # 弹出生成选项对话框
+    options_dialog = GenerateOptionsDialog(root)
+    if not options_dialog.confirmed:
+        # 用户取消
+        return
+    
+    custom_filename = options_dialog.filename
+    auto_open = options_dialog.auto_open
+    
+    logger.info(f"开始生成图片，代码长度：{len(code)} 字符，文件名：{custom_filename}")
     
     # 禁用按钮，显示加载状态
     generate_btn.config(state=tk.DISABLED, text="⏳ 生成中...")
     root.update_idletasks()
     
+    # 获取自定义文件名
+    if not custom_filename:
+        custom_filename = "mermaid_output"
+    
     # 获取保存路径
     script_folder = os.path.dirname(os.path.abspath(__file__))
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    default_name = f"mermaid_output_{timestamp}.png"
-    
-    # 使用自定义文件名（可选）
+    default_name = f"{custom_filename}_{timestamp}.png"
     save_path = os.path.join(script_folder, default_name)
     
     try:
@@ -312,9 +344,11 @@ def generate():
         # 显示进度信息
         status_label.config(text="正在初始化浏览器...", fg="blue")
         root.update_idletasks()
+        logger.info("正在初始化浏览器...")
         
         status_label.config(text="正在渲染图表...", fg="blue")
         root.update_idletasks()
+        logger.info("正在渲染图表...")
         
         # 执行转换
         success = converter.convert(code, save_path, timeout=30000)
@@ -322,16 +356,19 @@ def generate():
         if success:
             status_label.config(text="✅ 生成成功！", fg="green")
             root.update_idletasks()
+            logger.info(f"生成成功：{save_path}")
             
+            file_size = os.path.getsize(save_path) / 1024
             messagebox.showinfo(
                 "成功", 
-                f"✅ 图片已生成:\n{save_path}\n\n文件大小：{os.path.getsize(save_path) / 1024:.2f} KB"
+                f"✅ 图片已生成:\n{save_path}\n\n文件大小：{file_size:.2f} KB"
             )
             
-            # 自动打开文件夹（仅 Windows）
-            if os.name == "nt":
+            # 根据用户选择是否打开文件夹
+            if auto_open and os.name == "nt":
                 os.startfile(script_folder)
         else:
+            logger.error("转换返回失败状态")
             raise RuntimeError("转换返回失败状态")
             
     except FileNotFoundError as e:
@@ -375,9 +412,149 @@ def generate():
         )
     finally:
         # 恢复按钮状态
-        generate_btn.config(state=tk.NORMAL, text="🔥 生成图片到桌面")
+        generate_btn.config(state=tk.NORMAL, text="🔥 生成图片")
         # 2 秒后清除状态消息
         root.after(2000, lambda: status_label.config(text="", fg="black"))
+
+
+def example_mermaid_code():
+    """返回示例 Mermaid 代码"""
+    return """graph TD
+    A[开始] --> B{是否首次使用？}
+    B -->|是 | C[查看帮助文档]
+    B -->|否 | D[输入 Mermaid 代码]
+    C --> D
+    D --> E[点击生成按钮]
+    E --> F{生成成功？}
+    F -->|是 | G[保存图片]
+    F -->|否 | H[检查错误]
+    H --> D
+    G --> I[完成]
+    
+    style A fill:#95E1D3,stroke:#333,stroke-width:2px
+    style I fill:#FFD3B6,stroke:#333,stroke-width:2px
+    style G fill:#AA96DA,stroke:#333,stroke-width:2px"""
+
+
+class GenerateOptionsDialog:
+    """生成选项对话框类"""
+    def __init__(self, parent):
+        self.confirmed = False
+        self.filename = "mermaid_output"
+        self.auto_open = True
+        
+        self.dialog = tk.Toplevel(parent)
+        self.dialog.title("生成选项")
+        self.dialog.geometry("500x240")  # 设置窗口尺寸
+        self.dialog.resizable(False, False)
+        self.dialog.transient(parent)  # 设置为子窗口
+        self.dialog.grab_set()  # 模态对话框
+        
+        # 等待窗口初始化以获取正确尺寸
+        self.dialog.update_idletasks()
+        
+        # 计算居中位置（相对于父窗口）
+        parent_x = parent.winfo_x()
+        parent_y = parent.winfo_y()
+        parent_width = parent.winfo_width()
+        parent_height = parent.winfo_height()
+        
+        dialog_width = 500
+        dialog_height = 240
+        
+        x = parent_x + (parent_width - dialog_width) // 2
+        y = parent_y + (parent_height - dialog_height) // 2
+        
+        self.dialog.geometry(f"+{x}+{y}")
+        
+        # 标题
+        title_label = tk.Label(
+            self.dialog,
+            text="📝 生成选项设置",
+            font=("微软雅黑", 14, "bold"),
+            fg="#2E86AB"
+        )
+        title_label.pack(pady=15)
+        
+        # 文件名输入区域
+        filename_frame = tk.Frame(self.dialog)
+        filename_frame.pack(fill=tk.X, padx=40, pady=12)
+        
+        tk.Label(
+            filename_frame,
+            text="输出文件名（不含扩展名）：",
+            font=("微软雅黑", 10),
+            fg="#333",
+            width=28,
+            anchor="e"
+        ).pack(side=tk.LEFT)
+        
+        self.filename_entry = tk.Entry(
+            filename_frame,
+            font=("微软雅黑", 10),
+            width=20
+        )
+        self.filename_entry.pack(side=tk.LEFT, padx=(10, 0))
+        self.filename_entry.insert(0, "mermaid_output")
+        
+        # 自动打开选项
+        options_frame = tk.Frame(self.dialog)
+        options_frame.pack(fill=tk.X, padx=40, pady=12)
+        
+        self.auto_open_var = tk.BooleanVar(value=True)
+        auto_open_check = tk.Checkbutton(
+            options_frame,
+            text="生成后自动打开文件夹",
+            variable=self.auto_open_var,
+            font=("微软雅黑", 10),
+            fg="#333"
+        )
+        auto_open_check.pack(anchor="w", padx=18)
+        
+        # 按钮区域
+        button_frame = tk.Frame(self.dialog)
+        button_frame.pack(fill=tk.X, padx=40, pady=(12, 20))
+        
+        cancel_btn = tk.Button(
+            button_frame,
+            text="取消",
+            command=self.dialog.destroy,
+            font=("微软雅黑", 12),
+            bg="#E8E8E8",
+            fg="#333",
+            padx=50,
+            pady=15,
+            width=8
+        )
+        cancel_btn.pack(side=tk.RIGHT, padx=(15, 0))
+        
+        ok_btn = tk.Button(
+            button_frame,
+            text="确定",
+            command=self.on_confirm,
+            font=("微软雅黑", 12, "bold"),
+            bg="#2E86AB",
+            fg="white",
+            padx=50,
+            pady=15,
+            width=8
+        )
+        ok_btn.pack(side=tk.RIGHT)
+        
+        # 绑定回车键
+        self.dialog.bind('<Return>', lambda event: self.on_confirm())
+        self.dialog.bind('<Escape>', lambda event: self.dialog.destroy())
+        
+        # 等待用户操作
+        self.dialog.wait_window()
+    
+    def on_confirm(self):
+        """确认按钮处理"""
+        self.filename = self.filename_entry.get().strip()
+        self.auto_open = self.auto_open_var.get()
+        self.confirmed = True
+        self.dialog.destroy()
+
 
 # --------------------------
 # 主界面
@@ -389,7 +566,16 @@ if __name__ == "__main__":
         root = tk.Tk()
         root.title("Mermaid 转图片工具（专业版）")
         root.geometry("900x700")
-        root.eval('tk::PlaceWindow . center')
+        
+        # 手动计算居中位置（更可靠的方法）
+        root.update_idletasks()
+        screen_width = root.winfo_screenwidth()
+        screen_height = root.winfo_screenheight()
+        window_width = 900
+        window_height = 700
+        x = (screen_width - window_width) // 2
+        y = (screen_height - window_height) // 2
+        root.geometry(f"{window_width}x{window_height}+{x}+{y}")
         
         # 设置窗口图标（如果有的话）
         try:
@@ -427,11 +613,11 @@ if __name__ == "__main__":
         # 输入区域标签
         input_frame = tk.Frame(root)
         input_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
-        
+                
         tk.Label(
             input_frame,
             text="请输入 Mermaid 代码（支持 graph、flowchart、sequenceDiagram 等）",
-            font=("微软雅盒", 10, "bold"),
+            font=("微软雅黑", 10, "bold"),
             fg="#333"
         ).pack(anchor="w", pady=(0, 5))
         
@@ -481,6 +667,23 @@ if __name__ == "__main__":
         )
         generate_btn.pack(pady=12)
         
+        # 预初始化浏览器（在后台启动，避免第一次点击卡顿）
+        def init_browser_async():
+            """异步初始化浏览器"""
+            try:
+                logger.info("后台预初始化浏览器...")
+                converter = get_converter()
+                converter.initialize_browser()
+                logger.info("浏览器预初始化完成")
+                status_label.config(text="✓ 浏览器就绪", fg="green")
+                root.after(3000, lambda: status_label.config(text="就绪", fg="black"))
+            except Exception as e:
+                logger.error(f"浏览器预初始化失败：{e}")
+                status_label.config(text="⚠ 浏览器未就绪", fg="orange")
+        
+        # 延迟 1 秒后开始预初始化（给 GUI 启动时间）
+        root.after(1000, init_browser_async)
+        
         # 绑定窗口关闭事件
         def on_close():
             if messagebox.askokcancel("退出", "确定要退出吗？"):
@@ -504,22 +707,3 @@ if __name__ == "__main__":
             f"程序无法启动:\n{type(e).__name__}: {str(e)}\n\n请查看日志文件获取详细信息"
         )
         sys.exit(1)
-
-
-def example_mermaid_code():
-    """返回示例 Mermaid 代码"""
-    return """graph TD
-    A[开始] --> B{是否首次使用？}
-    B -->|是 | C[查看帮助文档]
-    B -->|否 | D[输入 Mermaid 代码]
-    C --> D
-    D --> E[点击生成按钮]
-    E --> F{生成成功？}
-    F -->|是 | G[保存图片]
-    F -->|否 | H[检查错误]
-    H --> D
-    G --> I[完成]
-    
-    style A fill:#95E1D3,stroke:#333,stroke-width:2px
-    style I fill:#FFD3B6,stroke:#333,stroke-width:2px
-    style G fill:#AA96DA,stroke:#333,stroke-width:2px"""
